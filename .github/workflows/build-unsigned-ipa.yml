@@ -2,12 +2,21 @@ name: Build unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: GitHub-hosted standard macOS runner (free for public repos)
+        required: false
+        default: macos-14
+        type: choice
+        options:
+          - macos-14
+          - macos-15
   push:
     branches: [main]
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
