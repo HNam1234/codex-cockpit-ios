@@ -128,6 +128,24 @@ final class ProfileMappingTests: XCTestCase {
         XCTAssertEqual(binding.profile(in: store).id, "1")
     }
 
+    func testAppRouterAppendsRoutesToSelectedTabPath() {
+        let router = AppRouter()
+        router.selectedTab = .cockpit
+        router.showAccount("1")
+        router.openBrowser(accountID: "1")
+
+        XCTAssertEqual(router.cockpitPath.count, 2)
+        XCTAssertEqual(router.profilePath.count, 0)
+
+        router.selectedTab = .profiles
+        router.showAccount("2")
+        router.openBrowser(accountID: "2")
+        router.openProfileBrowser(profileID: "3")
+
+        XCTAssertEqual(router.cockpitPath.count, 2)
+        XCTAssertEqual(router.profilePath.count, 3)
+    }
+
     private func account(
         id: String,
         name: String,

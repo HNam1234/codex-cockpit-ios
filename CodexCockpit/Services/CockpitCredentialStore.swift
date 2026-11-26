@@ -106,9 +106,16 @@ final class CockpitCredentialModel: ObservableObject {
     @Published private(set) var revision = 0
 
     private let store: CockpitCredentialStore
+    private let onCredentialChange: () -> Void
 
-    init(store: CockpitCredentialStore = .shared) {
+    init(
+        store: CockpitCredentialStore = .shared,
+        onCredentialChange: @escaping () -> Void = {
+            Task { await CockpitAPI.shared.invalidateCredentialCache() }
+        }
+    ) {
         self.store = store
+        self.onCredentialChange = onCredentialChange
         isConfigured = store.isConfigured
     }
 
@@ -120,6 +127,7 @@ final class CockpitCredentialModel: ObservableObject {
             isConfigured = true
             errorMessage = nil
             revision += 1
+            onCredentialChange()
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -135,6 +143,7 @@ final class CockpitCredentialModel: ObservableObject {
             isConfigured = false
             errorMessage = nil
             revision += 1
+            onCredentialChange()
             return true
         } catch {
             errorMessage = error.localizedDescription

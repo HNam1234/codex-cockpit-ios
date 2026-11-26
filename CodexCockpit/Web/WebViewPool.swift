@@ -273,6 +273,9 @@ final class WebViewPool {
 private final class SessionDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private let state: BrowserState
     private var observations: [NSKeyValueObservation] = []
+    private var probeTask: Task<Void, Never>?
+    private var lastProbeTimestamp: Date?
+    private var lastProbedURL: URL?
     var onIdentityDetected: ((WebAccountIdentity) -> Void)?
     var lastFinishedAt: Date?
 
@@ -280,24 +283,46 @@ private final class SessionDelegate: NSObject, WKNavigationDelegate, WKUIDelegat
         self.state = state
     }
 
+    private static func runOnMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            Task { @MainActor in
+                work()
+            }
+        }
+    }
+
     func observe(_ webView: WKWebView) {
-        let update: (WKWebView) -> Void = { [weak self] webView in
-            guard let self else { return }
-            Task { @MainActor in self.state.update(from: webView) }
+        let syncState: (WKWebView) -> Void = { [weak self] webView in
+            Self.runOnMain {
+                guard let self else { return }
+                self.state.update(from: webView)
+            }
+        }
+        let urlObserver = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
+            syncState(webView)
+            Self.runOnMain {
+                self?.handleURLChange(in: webView)
+            }
         }
         observations = [
-            webView.observe(\.title, options: [.new]) { webView, _ in update(webView) },
-            webView.observe(\.url, options: [.new]) { webView, _ in update(webView) },
-            webView.observe(\.canGoBack, options: [.new]) { webView, _ in update(webView) },
-            webView.observe(\.canGoForward, options: [.new]) { webView, _ in update(webView) },
-            webView.observe(\.isLoading, options: [.new]) { webView, _ in update(webView) },
-            webView.observe(\.estimatedProgress, options: [.new]) { webView, _ in update(webView) }
+            webView.observe(\.title, options: [.new]) { webView, _ in syncState(webView) },
+            urlObserver,
+            webView.observe(\.canGoBack, options: [.new]) { webView, _ in syncState(webView) },
+            webView.observe(\.canGoForward, options: [.new]) { webView, _ in syncState(webView) },
+            webView.observe(\.isLoading, options: [.new]) { webView, _ in syncState(webView) },
+            webView.observe(\.estimatedProgress, options: [.new]) { webView, _ in syncState(webView) }
         ]
     }
 
     func stopObserving() {
         observations.forEach { $0.invalidate() }
         observations.removeAll()
+        probeTask?.cancel()
+        probeTask = nil
     }
 
     func webView(
@@ -332,8 +357,17 @@ private final class SessionDelegate: NSObject, WKNavigationDelegate, WKUIDelegat
         return nil
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Self.runOnMain { [weak self] in
+            self?.state.clearError()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        state.errorMessage = error.localizedDescription
+        guard !Self.shouldIgnoreNavigationError(error) else { return }
+        Self.runOnMain { [weak self] in
+            self?.state.errorMessage = error.localizedDescription
+        }
     }
 
     func webView(
@@ -341,14 +375,20 @@ private final class SessionDelegate: NSObject, WKNavigationDelegate, WKUIDelegat
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        state.errorMessage = error.localizedDescription
+        guard !Self.shouldIgnoreNavigationError(error) else { return }
+        Self.runOnMain { [weak self] in
+            self?.state.errorMessage = error.localizedDescription
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        lastFinishedAt = Date()
-        state.update(from: webView)
-        probeChatGPTIdentity(in: webView)
-        state.fillPendingDeviceCodeIfPossible()
+        Self.runOnMain { [weak self, weak webView] in
+            guard let self, let webView else { return }
+            self.lastFinishedAt = Date()
+            self.state.update(from: webView)
+            self.scheduleIdentityProbe(in: webView, delay: .zero)
+            self.state.fillPendingDeviceCodeIfPossible()
+        }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -366,12 +406,42 @@ private final class SessionDelegate: NSObject, WKNavigationDelegate, WKUIDelegat
         state.handleAutofillMessage(type: type)
     }
 
-    private func probeChatGPTIdentity(in webView: WKWebView) {
-        guard webView.url?.host?.lowercased() == AppURLs.chatGPT.host else { return }
-        Task { @MainActor [weak self, weak webView] in
-            guard let webView,
-                  let identity = await WebIdentityBridge.detectChatGPTSession(in: webView) else { return }
-            self?.onIdentityDetected?(identity)
+    private func handleURLChange(in webView: WKWebView) {
+        guard !webView.isLoading,
+              webView.url?.host?.lowercased() == AppURLs.chatGPT.host else { return }
+        scheduleIdentityProbe(in: webView, delay: .milliseconds(800))
+    }
+
+    private func scheduleIdentityProbe(in webView: WKWebView, delay: Duration) {
+        guard let url = webView.url,
+              url.host?.lowercased() == AppURLs.chatGPT.host else { return }
+        if let lastProbeTimestamp,
+           lastProbedURL == url,
+           Date().timeIntervalSince(lastProbeTimestamp) < 1.5 {
+            return
         }
+
+        probeTask?.cancel()
+        probeTask = Task { @MainActor [weak self, weak webView] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard let self, let webView, !Task.isCancelled else { return }
+            self.lastProbedURL = webView.url
+            self.lastProbeTimestamp = Date()
+            guard let identity = await WebIdentityBridge.detectChatGPTSession(in: webView) else { return }
+            self.onIdentityDetected?(identity)
+        }
+    }
+
+    nonisolated private static func shouldIgnoreNavigationError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return true
+        }
+        return false
     }
 }

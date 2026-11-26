@@ -10,26 +10,30 @@ struct AccountDetailView: View {
     @State private var confirmingReset = false
     @State private var resetMessage: String?
 
+    private static let expiryFormat = Date.FormatStyle(date: .numeric, time: .shortened)
+
     var body: some View {
         ZStack {
             CockpitBackdrop()
             if let account = store.account(id: accountID) {
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 22) {
-                        accountHero(account)
-                        quotaCard(account)
-                        webKitCard
-                        actionGrid(account)
-                    if let session = store.loginSessions[accountID] {
-                        AuthorizationStatusCard(session: session) {
-                            router.openBrowser(
-                                accountID: accountID,
-                                launch: BrowserLaunch(mode: .device, code: session.userCode, verificationURL: session.verificationURL)
-                            )
+                TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                    ScrollView(showsIndicators: false) {
+                        VStack(spacing: 22) {
+                            accountHero(account, now: timeline.date)
+                            quotaCard(account, now: timeline.date)
+                            webKitCard
+                            actionGrid(account)
+                            if let session = store.loginSessions[accountID] {
+                                AuthorizationStatusCard(session: session) {
+                                    router.openBrowser(
+                                        accountID: accountID,
+                                        launch: BrowserLaunch(mode: .device, code: session.userCode, verificationURL: session.verificationURL)
+                                    )
+                                }
+                            }
                         }
+                        .padding(.horizontal, 16).padding(.bottom, 28)
                     }
-                    }
-                    .padding(.horizontal, 16).padding(.bottom, 28)
                 }
             } else {
                 ContentUnavailableView("Không tìm thấy tài khoản", systemImage: "person.crop.circle.badge.questionmark")
@@ -39,11 +43,15 @@ struct AccountDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
         .sheet(isPresented: $showingMapping) { MappingPicker(accountID: accountID) }
-        .confirmationDialog("Dùng một reset credit cho tài khoản này?", isPresented: $confirmingReset) {
+        .confirmationDialog(
+            "Dùng 1 trong \(store.account(id: accountID)?.resetCredits ?? 0) reset credit cho \(store.account(id: accountID).map { mappings.displayIdentity(for: $0) } ?? "tài khoản này")?",
+            isPresented: $confirmingReset,
+            titleVisibility: .visible
+        ) {
             Button("Xác nhận reset", role: .destructive) {
                 Task {
                     if let outcome = await store.consumeResetCredit(accountID: accountID) {
-                        resetMessage = resetText(outcome)
+                        resetMessage = ResetOutcomeFormatter.message(for: outcome)
                     }
                 }
             }
@@ -53,13 +61,17 @@ struct AccountDetailView: View {
         } message: { Text(resetMessage ?? "") }
     }
 
-    private func accountHero(_ account: AccountSnapshot) -> some View {
+    private func accountHero(_ account: AccountSnapshot, now: Date) -> some View {
         VStack(spacing: 13) {
             ProfileArtwork(seed: account.id, symbol: "command", size: 118)
-            VStack(spacing: 4) {
+            VStack(spacing: 6) {
                 Text(mappings.displayIdentity(for: account)).font(.title2.weight(.bold)).lineLimit(1)
                 Text([account.name, account.plan?.uppercased()].compactMap { $0 }.joined(separator: " · "))
                     .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                if let subscriptionState = account.subscriptionState(now: now),
+                   let detail = account.subscriptionRemainingDetail(now: now) {
+                    subscriptionPill(state: subscriptionState, detail: detail)
+                }
             }
             if let error = account.error, !account.ok {
                 Label(error, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
@@ -68,10 +80,32 @@ struct AccountDetailView: View {
         .frame(maxWidth: .infinity).padding(.top, 10)
     }
 
-    private func quotaCard(_ account: AccountSnapshot) -> some View {
+    private func subscriptionPill(state: SubscriptionState, detail: String) -> some View {
+        let color: Color
+        let expiryDate: Date
+        switch state {
+        case .expired(let date):
+            color = .red
+            expiryDate = date
+        case .active(let days, _, let date):
+            color = days < 3 ? .orange : .green
+            expiryDate = date
+        }
+        return Label(
+            "\(detail) · Hết hạn \(expiryDate.formatted(Self.expiryFormat))",
+            systemImage: "calendar.badge.clock"
+        )
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(color)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.14), in: Capsule())
+    }
+
+    private func quotaCard(_ account: AccountSnapshot, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             SectionHeading(title: "Quota", caption: "Còn lại")
-            ForEach(account.windows) { window in QuotaProgressRow(window: window) }
+            ForEach(account.windows) { window in QuotaProgressRow(window: window, now: now) }
         }
         .padding(18).glassCard()
     }
@@ -97,7 +131,12 @@ struct AccountDetailView: View {
     }
 
     private func actionGrid(_ account: AccountSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
+        let isBusy = store.busyAccounts.contains(accountID)
+        let isResetting = store.resettingAccounts.contains(accountID)
+        let serverAllowsReset = store.capabilities?.resetCredit == true
+        let canReset = account.resetCredits > 0 && serverAllowsReset && !isBusy
+
+        return VStack(alignment: .leading, spacing: 13) {
             SectionHeading(title: "Điều khiển")
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
                 actionTile("Cập nhật", icon: "arrow.clockwise", tint: .blue) {
@@ -114,36 +153,68 @@ struct AccountDetailView: View {
                         }
                     }
                 }
-                if account.resetCredits > 0, store.capabilities?.resetCredit == true {
-                    actionTile("Reset credit · \(account.resetCredits)", icon: "arrow.counterclockwise.circle.fill", tint: CockpitTheme.accent) {
-                        confirmingReset = true
+            }
+
+            Button {
+                confirmingReset = true
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.counterclockwise.circle.fill")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(canReset ? CockpitTheme.accent : .secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(account.resetCredits > 0 ? "Dùng Reset Credit · \(account.resetCredits)" : "Reset credit · 0")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text(resetSubtitle(account: account, serverAllowsReset: serverAllowsReset))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if isResetting {
+                        ProgressView().controlSize(.small)
+                    } else if canReset {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.tertiary)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(15)
+                .glassCard(cornerRadius: 20, elevated: false)
+                .opacity(canReset || isResetting ? 1 : 0.65)
             }
+            .buttonStyle(.plain)
+            .disabled(!canReset)
         }
+    }
+
+    private func resetSubtitle(account: AccountSnapshot, serverAllowsReset: Bool) -> String {
+        if !serverAllowsReset {
+            return "VPS chưa bật tính năng reset credit"
+        }
+        if account.resetCredits > 0 {
+            return "Khôi phục ngay hạn mức quota đang dùng"
+        }
+        return "Tài khoản hiện không có reset credit khả dụng"
     }
 
     private func actionTile(_ title: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let isBusy = store.busyAccounts.contains(accountID)
+        return Button(action: action) {
             VStack(alignment: .leading, spacing: 16) {
-                Image(systemName: icon).font(.title2.weight(.semibold)).foregroundStyle(tint)
+                HStack {
+                    Image(systemName: icon).font(.title2.weight(.semibold)).foregroundStyle(tint)
+                    Spacer()
+                    if isBusy { ProgressView().controlSize(.small) }
+                }
                 Text(title).font(.subheadline.weight(.bold)).foregroundStyle(.primary).lineLimit(1)
             }
             .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-            .padding(15).glassCard(cornerRadius: 20)
+            .padding(15).glassCard(cornerRadius: 20, elevated: false)
         }
         .buttonStyle(.plain)
-        .disabled(store.busyAccounts.contains(accountID))
-    }
-
-    private func resetText(_ outcome: String) -> String {
-        switch outcome {
-        case "reset": return "Đã reset usage thành công."
-        case "nothingToReset": return "Hiện không có usage cần reset."
-        case "noCredit": return "Tài khoản không còn reset credit."
-        case "alreadyRedeemed": return "Yêu cầu này đã được xử lý trước đó."
-        default: return "VPS trả kết quả: \(outcome)"
-        }
+        .disabled(isBusy)
     }
 }
 
@@ -151,11 +222,20 @@ private struct AuthorizationStatusCard: View {
     let session: LoginSession
     let open: () -> Void
 
+    private var statusLabel: String {
+        switch session.status {
+        case "succeeded": return "Hoàn tất"
+        case "expired": return "Hết hạn"
+        case "failed": return "Thất bại"
+        default: return session.status
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionHeading(title: "Ủy quyền", caption: session.status == "succeeded" ? "Hoàn tất" : session.status)
-            LabeledContent("Trạng thái", value: session.status == "succeeded" ? "Hoàn tất" : session.status)
-            if let code = session.userCode {
+            SectionHeading(title: "Ủy quyền", caption: statusLabel)
+            LabeledContent("Trạng thái", value: statusLabel)
+            if let code = session.userCode, session.status != "expired" {
                 HStack {
                     Text(code).font(.title3.monospaced().weight(.bold)).textSelection(.enabled)
                     Spacer()
@@ -207,19 +287,23 @@ private struct MappingPicker: View {
 }
 
 struct AccountBrowserView: View {
-    let accountID: String
+    let accountID: String?
     let launch: BrowserLaunch
     let profileBinding: BrowserProfileBinding
     @EnvironmentObject private var store: CockpitStore
     @EnvironmentObject private var mappings: ProfileMappingStore
+    @EnvironmentObject private var identityScanner: WebIdentityScanner
     @ObservedObject private var browser: BrowserState
     @State private var showingCodeEntry = false
     @State private var showingClear = false
+    @State private var isClearingSession = false
+    @State private var clearErrorMessage: String?
+    @State private var identityStatusMessage: String?
     @State private var webViewGeneration = UUID()
 
     @MainActor
     init(
-        accountID: String,
+        accountID: String?,
         launch: BrowserLaunch,
         profileBinding: BrowserProfileBinding
     ) {
@@ -237,16 +321,32 @@ struct AccountBrowserView: View {
         let profile = profileBinding.profile(in: mappings)
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
-                ProfileWebView(
-                    profile: profile,
-                    initialRequest: URLRequest(url: initialURL),
-                    state: browser,
-                    onIdentityDetected: { identity in
-                        mappings.record(identity: identity, for: profile.id, accounts: store.accounts)
-                    }
-                )
-                .id(webViewGeneration)
+                if isClearingSession {
+                    ProgressView("Đang xóa session…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProfileWebView(
+                        profile: profile,
+                        initialRequest: URLRequest(url: initialURL),
+                        state: browser,
+                        onIdentityDetected: { identity in
+                            mappings.record(identity: identity, for: profile.id, accounts: store.accounts)
+                        }
+                    )
+                    .id(webViewGeneration)
+                }
                 if browser.isLoading { ProgressView(value: browser.progress).progressViewStyle(.linear) }
+                if let error = browser.errorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(error).font(.caption).lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button("Thử lại") { browser.reload() }.font(.caption.weight(.bold))
+                        Button { browser.clearError() } label: { Image(systemName: "xmark") }.font(.caption)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(.regularMaterial)
+                }
             }
             autofillStatusChip
             Divider()
@@ -257,7 +357,11 @@ struct AccountBrowserView: View {
                 Spacer()
                 Text(browser.currentURL?.host ?? profile.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
-                Button { browser.reload() } label: { Image(systemName: "arrow.clockwise") }
+                Button {
+                    if browser.isLoading { browser.stopLoading() } else { browser.reload() }
+                } label: {
+                    Image(systemName: browser.isLoading ? "xmark" : "arrow.clockwise")
+                }
                 Spacer()
                 Button { presentCodeEntry(for: profile) } label: { Image(systemName: "key.horizontal") }
             }
@@ -269,6 +373,19 @@ struct AccountBrowserView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button("ChatGPT") { browser.open(AppURLs.chatGPT) }
+                    Button("Đồng bộ tài khoản") {
+                        Task {
+                            if let identity = await browser.detectIdentity() {
+                                mappings.record(identity: identity, for: profile.id, accounts: store.accounts)
+                                identityStatusMessage = "Đã đồng bộ: \(identity.label)"
+                            } else {
+                                identityStatusMessage = "Chưa tìm thấy phiên ChatGPT đang đăng nhập trên trang này."
+                            }
+                        }
+                    }
+                    if let url = browser.currentURL {
+                        Button("Sao chép URL") { UIPasteboard.general.string = url.absoluteString }
+                    }
                     Button("Nhập device code") { presentCodeEntry(for: profile) }
                     Button("Xóa session", role: .destructive) { showingClear = true }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -298,13 +415,26 @@ struct AccountBrowserView: View {
         .confirmationDialog("Xóa cookie và session của \(profile.name)?", isPresented: $showingClear) {
             Button("Xóa profile", role: .destructive) {
                 Task {
+                    isClearingSession = true
                     WebViewPool.shared.evict(profileID: profile.id)
-                    try? await ProfileDataStore.clear(identifier: profile.dataStoreIdentifier)
-                    mappings.clearIdentity(for: profile.id)
-                    webViewGeneration = UUID()
+                    do {
+                        try await ProfileDataStore.clear(identifier: profile.dataStoreIdentifier)
+                        mappings.clearIdentity(for: profile.id)
+                        identityScanner.invalidateProfile(profile.id)
+                        webViewGeneration = UUID()
+                    } catch {
+                        clearErrorMessage = error.localizedDescription
+                    }
+                    isClearingSession = false
                 }
             }
         }
+        .alert("Không thể xóa session", isPresented: Binding(get: { clearErrorMessage != nil }, set: { if !$0 { clearErrorMessage = nil } })) {
+            Button("OK") { clearErrorMessage = nil }
+        } message: { Text(clearErrorMessage ?? "") }
+        .alert("Đồng bộ WebKit", isPresented: Binding(get: { identityStatusMessage != nil }, set: { if !$0 { identityStatusMessage = nil } })) {
+            Button("OK") { identityStatusMessage = nil }
+        } message: { Text(identityStatusMessage ?? "") }
     }
 
     private var initialURL: URL {

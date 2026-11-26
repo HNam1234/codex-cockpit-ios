@@ -76,16 +76,25 @@ final class TiboNotificationManager: NSObject, ObservableObject, UNUserNotificat
         }
     }
 
-    private func refreshAuthorizationStatus() async {
+    func refreshAuthorizationStatus() async {
         let settings = await center.notificationSettings()
-        guard isEnabled else { return }
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
             permissionDenied = false
-        default:
-            isEnabled = false
-            permissionDenied = settings.authorizationStatus == .denied
-            defaults.set(false, forKey: enabledKey)
+        case .denied:
+            permissionDenied = isEnabled
+            if isEnabled {
+                isEnabled = false
+                defaults.set(false, forKey: enabledKey)
+            }
+        case .notDetermined:
+            permissionDenied = false
+            if isEnabled {
+                isEnabled = false
+                defaults.set(false, forKey: enabledKey)
+            }
+        @unknown default:
+            break
         }
     }
 

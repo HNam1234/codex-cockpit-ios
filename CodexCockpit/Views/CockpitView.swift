@@ -5,6 +5,8 @@ struct CockpitView: View {
     @EnvironmentObject private var store: CockpitStore
     @EnvironmentObject private var mappings: ProfileMappingStore
     @EnvironmentObject private var credentials: CockpitCredentialModel
+    @State private var resetConfirmAccount: AccountSnapshot?
+    @State private var resetMessage: String?
 
     var body: some View {
         Group {
@@ -43,8 +45,31 @@ struct CockpitView: View {
             }
         }
         .alert("Không thể cập nhật", isPresented: errorBinding) {
-            Button("OK") { store.errorMessage = nil }
+            Button("Thử lại") {
+                store.errorMessage = nil
+                Task { await store.refreshAll() }
+            }
+            Button("OK", role: .cancel) { store.errorMessage = nil }
         } message: { Text(store.errorMessage ?? "Lỗi không xác định") }
+        .confirmationDialog(
+            "Dùng một reset credit cho \(resetConfirmAccount.map { mappings.displayIdentity(for: $0) } ?? "tài khoản này")?",
+            isPresented: Binding(get: { resetConfirmAccount != nil }, set: { if !$0 { resetConfirmAccount = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let target = resetConfirmAccount {
+                Button("Xác nhận reset (còn \(target.resetCredits))", role: .destructive) {
+                    resetConfirmAccount = nil
+                    Task {
+                        if let outcome = await store.consumeResetCredit(accountID: target.id) {
+                            resetMessage = ResetOutcomeFormatter.message(for: outcome)
+                        }
+                    }
+                }
+            }
+        }
+        .alert("Reset usage", isPresented: Binding(get: { resetMessage != nil }, set: { if !$0 { resetMessage = nil } })) {
+            Button("OK") { resetMessage = nil }
+        } message: { Text(resetMessage ?? "") }
     }
 
     private var heroHeader: some View {
@@ -53,7 +78,7 @@ struct CockpitView: View {
                 .font(.caption2.weight(.bold)).tracking(1.5).foregroundStyle(CockpitTheme.accent)
             Text("Quota của bạn").font(.system(size: 29, weight: .bold, design: .rounded))
             HStack(spacing: 3) {
-                Text("\(store.accounts.count) tài khoản · realtime")
+                Text("\(store.accounts.count) tài khoản · \(store.isUsingCachedData ? "bộ nhớ đệm" : "realtime")")
                 if store.updatedAt > 0 {
                     Text("· cập nhật")
                     Text(Date(timeIntervalSince1970: TimeInterval(store.updatedAt)), style: .relative)
@@ -80,18 +105,49 @@ struct CockpitView: View {
             } else if store.accounts.isEmpty && store.isLoading {
                 ProgressView("Đang tải quota…").frame(maxWidth: .infinity).padding(.vertical, 60)
             } else if store.accounts.isEmpty {
-                ContentUnavailableView("Chưa có tài khoản", systemImage: "person.crop.circle.badge.questionmark")
-                    .frame(maxWidth: .infinity).glassCard()
+                ContentUnavailableView {
+                    Label("Chưa có tài khoản", systemImage: "person.crop.circle.badge.questionmark")
+                } description: {
+                    if let error = store.errorMessage {
+                        Text(error)
+                    }
+                } actions: {
+                    Button("Thử lại") { Task { await store.load() } }
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity).glassCard()
             } else {
-                LazyVStack(spacing: 8) {
-                    ForEach(store.accounts) { account in
-                        Button { router.showAccount(account.id) } label: {
-                            AccountOverviewCard(
-                                account: account,
-                                displayIdentity: mappings.displayIdentity(for: account)
-                            )
+                TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                    LazyVStack(spacing: 8) {
+                        ForEach(store.accounts) { account in
+                            Button { router.showAccount(account.id) } label: {
+                                AccountOverviewCard(
+                                    account: account,
+                                    displayIdentity: mappings.displayIdentity(for: account),
+                                    now: timeline.date
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button {
+                                    Task { await store.refresh(accountID: account.id) }
+                                } label: {
+                                    Label("Cập nhật quota", systemImage: "arrow.clockwise")
+                                }
+                                Button {
+                                    router.openBrowser(accountID: account.id)
+                                } label: {
+                                    Label("Mở Web", systemImage: "safari.fill")
+                                }
+                                if account.resetCredits > 0, store.capabilities?.resetCredit == true {
+                                    Button(role: .destructive) {
+                                        resetConfirmAccount = account
+                                    } label: {
+                                        Label("Dùng reset credit (\(account.resetCredits))", systemImage: "arrow.counterclockwise.circle.fill")
+                                    }
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -99,7 +155,7 @@ struct CockpitView: View {
     }
 
     private var errorBinding: Binding<Bool> {
-        Binding(get: { store.errorMessage != nil }, set: { if !$0 { store.errorMessage = nil } })
+        Binding(get: { store.errorMessage != nil && !store.accounts.isEmpty }, set: { if !$0 { store.errorMessage = nil } })
     }
 }
 
@@ -165,7 +221,7 @@ struct TiboResetBanner: View {
             }
             .foregroundStyle(.white).padding(13)
         }
-        .frame(height: 124)
+        .frame(minHeight: 124)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .shadow(color: colors[0].opacity(0.22), radius: 14, y: 7)
         .accessibilityElement(children: .combine)
@@ -176,22 +232,50 @@ struct TiboResetBanner: View {
 struct AccountOverviewCard: View {
     let account: AccountSnapshot
     let displayIdentity: String
+    var now: Date = Date()
 
     var body: some View {
+        let subscriptionState = account.subscriptionState(now: now)
+        let subscriptionBadge = account.subscriptionRemainingBadge(now: now)
+
         HStack(spacing: 9) {
             ProfileArtwork(seed: account.id, symbol: account.ok ? "command" : "exclamationmark", size: 42)
             VStack(alignment: .leading, spacing: 3) {
                 Text(displayIdentity).font(.subheadline.weight(.bold)).lineLimit(1)
                 Text([account.name, account.plan?.uppercased()].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption2.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
+                if subscriptionBadge != nil || account.resetCredits > 0 {
+                    HStack(spacing: 6) {
+                        if let subscriptionBadge, let subscriptionState {
+                            HStack(spacing: 3) {
+                                Image(systemName: "calendar")
+                                Text(subscriptionBadge)
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(subscriptionColor(subscriptionState))
+                            .lineLimit(1)
+                        }
+                        if account.resetCredits > 0 {
+                            HStack(spacing: 2) {
+                                Image(systemName: "arrow.counterclockwise.circle.fill")
+                                Text("\(account.resetCredits)")
+                            }
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(CockpitTheme.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(CockpitTheme.accent.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
             }
-            .frame(maxWidth: 112, alignment: .leading)
-            Spacer(minLength: 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             if account.ok {
                 VStack(spacing: 6) {
                     ForEach(account.windows.prefix(2)) { window in MiniQuotaRow(window: window) }
                 }
-                .frame(width: 132)
+                .frame(width: 122)
             } else {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
             }
@@ -199,7 +283,16 @@ struct AccountOverviewCard: View {
         }
         .padding(.horizontal, 11).padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: 63)
-        .glassCard(cornerRadius: 18)
+        .glassCard(cornerRadius: 18, elevated: false)
+    }
+
+    private func subscriptionColor(_ state: SubscriptionState) -> Color {
+        switch state {
+        case .expired:
+            return .red
+        case .active(let days, _, _):
+            return days < 3 ? .orange : .secondary
+        }
     }
 }
 
@@ -218,14 +311,12 @@ private struct MiniQuotaRow: View {
                 Text("\(Int(window.remainingPercent.rounded()))%")
                     .font(.system(size: 9, weight: .heavy, design: .monospaced)).foregroundStyle(color)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.secondary.opacity(0.12))
-                    Capsule().fill(color)
-                        .frame(width: proxy.size.width * max(0, min(1, window.remainingPercent / 100)))
-                }
-            }
-            .frame(height: 4)
+            QuotaProgressBar(
+                progress: window.remainingPercent / 100,
+                trackColor: .secondary.opacity(0.12),
+                fillStyle: color,
+                height: 4
+            )
         }
     }
 }
@@ -233,9 +324,20 @@ private struct MiniQuotaRow: View {
 struct QuotaProgressRow: View {
     let window: QuotaWindow
     var compact = false
+    var now: Date = Date()
+
+    private static let resetFormat = Date.FormatStyle(date: .abbreviated, time: .shortened)
 
     private var color: Color {
         switch window.remainingPercent { case 50...: .green; case 20..<50: .orange; default: CockpitTheme.accent }
+    }
+
+    private var resetDescription: String {
+        let dateText = Date(timeIntervalSince1970: TimeInterval(window.resetsAt)).formatted(Self.resetFormat)
+        if let remaining = window.remainingDurationText(now: now) {
+            return "Reset \(dateText) (\(remaining))"
+        }
+        return "Reset \(dateText)"
     }
 
     var body: some View {
@@ -247,23 +349,48 @@ struct QuotaProgressRow: View {
                     .font((compact ? Font.caption : Font.subheadline).monospacedDigit().weight(.heavy))
                     .foregroundStyle(color)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.secondary.opacity(0.14))
-                    Capsule()
-                        .fill(LinearGradient(colors: [color, color.opacity(0.62)], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: proxy.size.width * max(0, min(1, window.remainingPercent / 100)))
-                }
-            }
-            .frame(height: compact ? 7 : 10)
+            QuotaProgressBar(
+                progress: window.remainingPercent / 100,
+                trackColor: .secondary.opacity(0.14),
+                fillStyle: LinearGradient(colors: [color, color.opacity(0.62)], startPoint: .leading, endPoint: .trailing),
+                height: compact ? 7 : 10
+            )
             if !compact {
                 HStack {
                     Text("Đã dùng \(Int(window.usedPercent.rounded()))%")
                     Spacer()
-                    Text("Reset \(Date(timeIntervalSince1970: TimeInterval(window.resetsAt)).formatted(date: .abbreviated, time: .shortened))")
+                    Text(resetDescription).lineLimit(1).minimumScaleFactor(0.85)
                 }
                 .font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+private struct QuotaProgressBar<Fill: ShapeStyle>: View {
+    let progress: Double
+    let trackColor: Color
+    let fillStyle: Fill
+    let height: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Capsule().fill(trackColor)
+            ProgressFillShape(progress: progress)
+                .fill(fillStyle)
+        }
+        .frame(height: height)
+        .clipShape(Capsule())
+    }
+}
+
+private struct ProgressFillShape: Shape {
+    let progress: Double
+
+    func path(in rect: CGRect) -> Path {
+        let clamped = max(0, min(1, progress))
+        let width = rect.width * clamped
+        guard width > 0 else { return Path() }
+        return Rectangle().path(in: CGRect(x: rect.minX, y: rect.minY, width: width, height: rect.height))
     }
 }

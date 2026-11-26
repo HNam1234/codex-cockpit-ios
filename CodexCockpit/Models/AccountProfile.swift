@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import SwiftUI
 
-struct WebProfile: Identifiable, Hashable, Codable {
+struct WebProfile: Identifiable, Hashable, Codable, Sendable {
     let id: String
 
     var name: String { "WebKit \(id)" }
@@ -34,13 +34,56 @@ struct BrowserProfileBinding: Hashable {
         profileID = mappings.profile(for: accountID).id
     }
 
+    init(profileID: String) {
+        self.profileID = profileID
+    }
+
     @MainActor
     func profile(in mappings: ProfileMappingStore) -> WebProfile {
         mappings.profile(id: profileID)
     }
 }
 
-struct QuotaWindow: Decodable, Hashable, Identifiable, Sendable {
+enum SubscriptionDurationFormatter {
+    static func shortText(seconds: Int) -> String {
+        guard seconds > 0 else { return "0 phút" }
+        let totalMinutes = seconds / 60
+        let totalHours = seconds / 3_600
+        let days = totalHours / 24
+        let hours = totalHours % 24
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days)n \(hours)g" : "\(days) ngày"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)g \(minutes)p" : "\(hours) giờ"
+        }
+        return minutes > 0 ? "\(minutes) phút" : "<1 phút"
+    }
+
+    static func detailedText(seconds: Int) -> String {
+        guard seconds > 0 else { return "0 phút" }
+        let totalMinutes = seconds / 60
+        let totalHours = seconds / 3_600
+        let days = totalHours / 24
+        let hours = totalHours % 24
+        let minutes = totalMinutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days) ngày \(hours) giờ" : "\(days) ngày"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours) giờ \(minutes) phút" : "\(hours) giờ"
+        }
+        return minutes > 0 ? "\(minutes) phút" : "<1 phút"
+    }
+}
+
+enum SubscriptionState: Equatable {
+    case active(days: Int, secondsRemaining: Int, expiresAt: Date)
+    case expired(expiresAt: Date)
+}
+
+struct QuotaWindow: Codable, Hashable, Identifiable, Sendable {
     let label: String
     let remainingPercent: Double
     let usedPercent: Double
@@ -48,6 +91,13 @@ struct QuotaWindow: Decodable, Hashable, Identifiable, Sendable {
     let windowMinutes: Int
 
     var id: String { "\(label)-\(windowMinutes)-\(resetsAt)" }
+
+    func remainingDurationText(now: Date = Date()) -> String? {
+        guard resetsAt > 0 else { return nil }
+        let remaining = Int(Date(timeIntervalSince1970: TimeInterval(resetsAt)).timeIntervalSince(now))
+        guard remaining > 0 else { return "đang cập nhật" }
+        return "còn \(SubscriptionDurationFormatter.shortText(seconds: remaining))"
+    }
 
     enum CodingKeys: String, CodingKey {
         case label
@@ -58,8 +108,8 @@ struct QuotaWindow: Decodable, Hashable, Identifiable, Sendable {
     }
 }
 
-struct TiboResetStatus: Decodable, Hashable {
-    struct Post: Decodable, Hashable {
+struct TiboResetStatus: Codable, Hashable, Sendable {
+    struct Post: Codable, Hashable, Sendable {
         let text: String
         let id: String
         let createdAt: String
@@ -98,29 +148,85 @@ struct TiboResetStatus: Decodable, Hashable {
     }
 }
 
-struct AccountSnapshot: Decodable, Identifiable, Hashable, Sendable {
+struct AccountSnapshot: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let displayName: String?
     let email: String?
     let plan: String?
+    let subscriptionExpiresAt: Int?
     let ok: Bool
     let error: String?
     let windows: [QuotaWindow]
     let resetCredits: Int
     let checkedAt: Int
 
+    init(
+        id: String,
+        name: String,
+        displayName: String? = nil,
+        email: String? = nil,
+        plan: String? = nil,
+        subscriptionExpiresAt: Int? = nil,
+        ok: Bool,
+        error: String? = nil,
+        windows: [QuotaWindow],
+        resetCredits: Int,
+        checkedAt: Int
+    ) {
+        self.id = id
+        self.name = name
+        self.displayName = displayName
+        self.email = email
+        self.plan = plan
+        self.subscriptionExpiresAt = subscriptionExpiresAt
+        self.ok = ok
+        self.error = error
+        self.windows = windows
+        self.resetCredits = resetCredits
+        self.checkedAt = checkedAt
+    }
+
     var identity: String { displayName ?? email ?? name }
+
+    func subscriptionState(now: Date = Date()) -> SubscriptionState? {
+        guard let subscriptionExpiresAt, subscriptionExpiresAt > 0 else { return nil }
+        let expiryDate = Date(timeIntervalSince1970: TimeInterval(subscriptionExpiresAt))
+        let remaining = Int(expiryDate.timeIntervalSince(now))
+        guard remaining > 0 else { return .expired(expiresAt: expiryDate) }
+        return .active(days: remaining / 86_400, secondsRemaining: remaining, expiresAt: expiryDate)
+    }
+
+    func subscriptionRemainingBadge(now: Date = Date()) -> String? {
+        guard let state = subscriptionState(now: now) else { return nil }
+        switch state {
+        case .expired:
+            return "Hết hạn"
+        case .active(_, let secondsRemaining, _):
+            return "Còn \(SubscriptionDurationFormatter.shortText(seconds: secondsRemaining))"
+        }
+    }
+
+    func subscriptionRemainingDetail(now: Date = Date()) -> String? {
+        guard let state = subscriptionState(now: now) else { return nil }
+        switch state {
+        case .expired:
+            return "Đã hết hạn"
+        case .active(_, let secondsRemaining, _):
+            return "Còn \(SubscriptionDurationFormatter.detailedText(seconds: secondsRemaining))"
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, email, plan, ok, error, windows
         case displayName = "display_name"
+        case subscriptionExpiresAt = "subscription_expires_at"
         case resetCredits = "reset_credits"
         case checkedAt = "checked_at"
     }
 }
 
-struct AppCapabilities: Decodable, Hashable {
+struct AppCapabilities: Codable, Hashable, Sendable {
     let reauthorize: Bool
     let refreshUsage: Bool
     let resetCredit: Bool
@@ -134,7 +240,7 @@ struct AppCapabilities: Decodable, Hashable {
     }
 }
 
-struct NativeStatusResponse: Decodable {
+struct NativeStatusResponse: Codable, Sendable {
     let generatedAt: Int
     let updatedAt: Int
     let pollSeconds: Int
@@ -187,6 +293,7 @@ struct BrowserLaunch: Hashable {
 enum AppRoute: Hashable {
     case accountDetail(String)
     case browser(String, BrowserLaunch)
+    case profileBrowser(String, BrowserLaunch)
 }
 
 enum AppTab: Hashable {
@@ -202,11 +309,24 @@ final class AppRouter: ObservableObject {
     @Published var profilePath = NavigationPath()
 
     func showAccount(_ accountID: String) {
-        cockpitPath.append(AppRoute.accountDetail(accountID))
+        append(AppRoute.accountDetail(accountID))
     }
 
     func openBrowser(accountID: String, launch: BrowserLaunch = .web) {
-        cockpitPath.append(AppRoute.browser(accountID, launch))
+        append(AppRoute.browser(accountID, launch))
+    }
+
+    func openProfileBrowser(profileID: String, launch: BrowserLaunch = .web) {
+        append(AppRoute.profileBrowser(profileID, launch))
+    }
+
+    private func append(_ route: AppRoute) {
+        switch selectedTab {
+        case .cockpit, .settings:
+            cockpitPath.append(route)
+        case .profiles:
+            profilePath.append(route)
+        }
     }
 }
 
@@ -215,6 +335,9 @@ final class ProfileMappingStore: ObservableObject {
     @Published private(set) var mappings: [String: String]
     @Published private(set) var profiles: [WebProfile]
     @Published private(set) var webIdentities: [String: WebAccountIdentity]
+
+    private var reverseMappings: [String: String] = [:]
+    private var profilesByID: [String: WebProfile] = [:]
 
     private let mappingKey = "CodexCockpit.profileMappings.v1"
     private let countKey = "CodexCockpit.profileCount.v1"
@@ -232,10 +355,24 @@ final class ProfileMappingStore: ObservableObject {
         }
         let count = max(5, defaults.integer(forKey: countKey))
         profiles = (1...count).map { WebProfile(id: String($0)) }
+        rebuildIndexes()
     }
 
     func synchronize(accounts: [AccountSnapshot]) {
-        while profiles.count < max(5, accounts.count) { addProfile(save: false) }
+        var changed = false
+        let targetCount = max(5, accounts.count)
+        if profiles.count < targetCount {
+            var nextID = (profiles.compactMap { Int($0.id) }.max() ?? 0) + 1
+            var expanded = profiles
+            expanded.reserveCapacity(targetCount)
+            while expanded.count < targetCount {
+                expanded.append(WebProfile(id: String(nextID)))
+                nextID += 1
+            }
+            profiles = expanded
+            changed = true
+        }
+
         var used = Set(mappings.values)
         for account in accounts where mappings[account.id] == nil {
             let preferred = profiles.first(where: { $0.id == account.id && !used.contains($0.id) })
@@ -243,14 +380,23 @@ final class ProfileMappingStore: ObservableObject {
             if let available {
                 mappings[account.id] = available.id
                 used.insert(available.id)
+                changed = true
             }
         }
+
+        let uniqueEmailToAccount = Self.uniqueEmailIndex(for: accounts)
         for (profileID, identity) in webIdentities {
-            if let accountID = uniqueAccountID(matching: identity, accounts: accounts) {
-                assignMapping(accountID: accountID, to: profileID)
+            if let email = identity.normalizedEmail,
+               let accountID = uniqueEmailToAccount[email],
+               assignMapping(accountID: accountID, to: profileID) {
+                changed = true
             }
         }
-        save()
+
+        if changed {
+            rebuildIndexes()
+            save()
+        }
     }
 
     func profile(for accountID: String) -> WebProfile {
@@ -259,24 +405,36 @@ final class ProfileMappingStore: ObservableObject {
     }
 
     func profile(id profileID: String) -> WebProfile {
-        profiles.first(where: { $0.id == profileID }) ?? WebProfile(id: profileID)
+        profilesByID[profileID] ?? WebProfile(id: profileID)
     }
 
     func mappedAccountID(for profileID: String) -> String? {
-        mappings.first(where: { $0.value == profileID })?.key
+        reverseMappings[profileID]
     }
 
     func assign(accountID: String, to profileID: String) {
-        assignMapping(accountID: accountID, to: profileID)
+        guard assignMapping(accountID: accountID, to: profileID) else { return }
+        rebuildIndexes()
         save()
     }
 
     func record(identity: WebAccountIdentity, for profileID: String, accounts: [AccountSnapshot]) {
-        webIdentities[profileID] = identity
-        if let accountID = uniqueAccountID(matching: identity, accounts: accounts) {
-            assignMapping(accountID: accountID, to: profileID)
+        let identityChanged = webIdentities[profileID] != identity
+        if identityChanged {
+            webIdentities[profileID] = identity
         }
-        save()
+
+        var mappingChanged = false
+        if let accountID = uniqueAccountID(matching: identity, accounts: accounts) {
+            mappingChanged = assignMapping(accountID: accountID, to: profileID)
+        }
+
+        if mappingChanged {
+            rebuildIndexes()
+        }
+        if identityChanged || mappingChanged {
+            save()
+        }
     }
 
     func displayIdentity(for account: AccountSnapshot) -> String {
@@ -289,17 +447,43 @@ final class ProfileMappingStore: ObservableObject {
             ?? account.name
     }
 
+    func webIdentity(for profileID: String) -> WebAccountIdentity? {
+        webIdentities[profileID]
+    }
+
     func clearIdentity(for profileID: String) {
-        webIdentities.removeValue(forKey: profileID)
+        guard webIdentities.removeValue(forKey: profileID) != nil else { return }
         save()
     }
 
-    private func assignMapping(accountID: String, to profileID: String) {
+    @discardableResult
+    private func assignMapping(accountID: String, to profileID: String) -> Bool {
         let oldProfile = mappings[accountID]
-        if let other = mappings.first(where: { $0.key != accountID && $0.value == profileID })?.key {
+        let conflictingAccount = mappings.first(where: { $0.key != accountID && $0.value == profileID })?.key
+        if oldProfile == profileID && conflictingAccount == nil {
+            return false
+        }
+        if let other = conflictingAccount {
             if let oldProfile { mappings[other] = oldProfile } else { mappings.removeValue(forKey: other) }
         }
         mappings[accountID] = profileID
+        return true
+    }
+
+    private func rebuildIndexes() {
+        var reverse: [String: String] = [:]
+        reverse.reserveCapacity(mappings.count)
+        for (accountID, profileID) in mappings {
+            reverse[profileID] = accountID
+        }
+        reverseMappings = reverse
+
+        var byID: [String: WebProfile] = [:]
+        byID.reserveCapacity(profiles.count)
+        for profile in profiles {
+            byID[profile.id] = profile
+        }
+        profilesByID = byID
     }
 
     private func uniqueAccountID(
@@ -311,9 +495,25 @@ final class ProfileMappingStore: ObservableObject {
         return matches.count == 1 ? matches[0].id : nil
     }
 
+    private static func uniqueEmailIndex(for accounts: [AccountSnapshot]) -> [String: String] {
+        var grouped: [String: [String]] = [:]
+        for account in accounts {
+            guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !email.isEmpty else { continue }
+            grouped[email, default: []].append(account.id)
+        }
+        var unique: [String: String] = [:]
+        for (email, ids) in grouped where ids.count == 1 {
+            unique[email] = ids[0]
+        }
+        return unique
+    }
+
     func addProfile(save shouldSave: Bool = true) {
         let next = (profiles.compactMap { Int($0.id) }.max() ?? 0) + 1
-        profiles.append(WebProfile(id: String(next)))
+        let profile = WebProfile(id: String(next))
+        profiles.append(profile)
+        profilesByID[profile.id] = profile
         if shouldSave { save() }
     }
 

@@ -1,6 +1,8 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var store: CockpitStore
     @EnvironmentObject private var mappings: ProfileMappingStore
     @EnvironmentObject private var tiboNotifications: TiboNotificationManager
@@ -82,8 +84,16 @@ struct SettingsView: View {
                                 .font(.caption)
                         }
                         if tiboNotifications.permissionDenied {
-                            Label("Quyền thông báo đang bị tắt trong Cài đặt iOS.", systemImage: "bell.slash.fill")
-                                .font(.caption).foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Label("Quyền thông báo đang bị tắt trong Cài đặt iOS.", systemImage: "bell.slash.fill")
+                                    .font(.caption).foregroundStyle(.orange)
+                                Button("Mở Cài đặt iOS") {
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        openURL(url)
+                                    }
+                                }
+                                .font(.caption.weight(.bold))
+                            }
                         }
                         Divider()
                         Text("VPS đọc tracker OpenTheRank và trạng thái công khai @thsottiaux trên X mỗi 15 phút. Tỷ lệ hôm nay là ước tính từ lịch sử + tín hiệu X; không dữ liệu tài khoản nào được gửi ra ngoài.")

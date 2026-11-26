@@ -25,10 +25,11 @@ final class BrowserState: ObservableObject {
 
     func open(_ url: URL) {
         errorMessage = nil
+        let request = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData)
         if let webView {
-            webView.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData))
+            webView.load(request)
         } else {
-            pendingRequest = URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData)
+            pendingRequest = request
         }
     }
 
@@ -75,7 +76,17 @@ final class BrowserState: ObservableObject {
 
     func goBack() { webView?.goBack() }
     func goForward() { webView?.goForward() }
-    func reload() { webView?.reload() }
+    func reload() {
+        errorMessage = nil
+        webView?.reload()
+    }
+    func stopLoading() { webView?.stopLoading() }
+    func clearError() { errorMessage = nil }
+
+    func detectIdentity() async -> WebAccountIdentity? {
+        guard let webView else { return nil }
+        return await WebIdentityBridge.detectChatGPTSession(in: webView)
+    }
 
     func attach(_ webView: WKWebView, initialRequest: URLRequest? = nil) {
         self.webView = webView
@@ -90,15 +101,23 @@ final class BrowserState: ObservableObject {
     }
 
     func update(from webView: WKWebView) {
-        title = webView.title ?? ""
-        currentURL = webView.url
-        if !DeviceCodeAutofill.supports(webView.url) {
+        let newTitle = webView.title ?? ""
+        if title != newTitle { title = newTitle }
+
+        let newURL = webView.url
+        if currentURL != newURL { currentURL = newURL }
+
+        if !DeviceCodeAutofill.supports(newURL), autofillStatus != .idle {
             setAutofillStatus(.idle)
         }
-        canGoBack = webView.canGoBack
-        canGoForward = webView.canGoForward
-        isLoading = webView.isLoading
-        progress = webView.estimatedProgress
+        if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
+        if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
+        if isLoading != webView.isLoading { isLoading = webView.isLoading }
+
+        let newProgress = webView.estimatedProgress
+        if abs(progress - newProgress) >= 0.01 || newProgress >= 1.0 || newProgress <= 0.0 {
+            if progress != newProgress { progress = newProgress }
+        }
     }
 
     private func setAutofillStatus(
@@ -107,7 +126,9 @@ final class BrowserState: ObservableObject {
     ) {
         autofillStatusResetTask?.cancel()
         autofillStatusResetTask = nil
-        autofillStatus = status
+        if autofillStatus != status {
+            autofillStatus = status
+        }
 
         guard let delay else { return }
         autofillStatusResetTask = Task { [weak self] in

@@ -1,6 +1,6 @@
 import Foundation
 
-struct WebAccountIdentity: Codable, Equatable {
+struct WebAccountIdentity: Codable, Equatable, Sendable {
     let name: String?
     let email: String?
 

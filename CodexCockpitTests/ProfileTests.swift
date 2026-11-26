@@ -60,4 +60,52 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(signal.presentationURL, URL(string: post.url))
         XCTAssertEqual(signal.presentationSource, "@thsottiaux")
     }
+
+    func testAccountSnapshotDecodesSubscriptionExpiryAndFormatsCountdown() throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let fiveDaysFourHours = Int(now.timeIntervalSince1970) + (5 * 86_400) + (4 * 3_600) + 120
+        let json = """
+        {
+          "id": "1",
+          "name": "Codex 1",
+          "plan": "plus",
+          "subscription_expires_at": \(fiveDaysFourHours),
+          "ok": true,
+          "windows": [],
+          "reset_credits": 2,
+          "checked_at": 1700000000
+        }
+        """
+
+        let snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.subscriptionExpiresAt, fiveDaysFourHours)
+        XCTAssertEqual(snapshot.subscriptionRemainingBadge(now: now), "Còn 5n 4g")
+        XCTAssertEqual(snapshot.subscriptionRemainingDetail(now: now), "Còn 5 ngày 4 giờ")
+        XCTAssertEqual(snapshot.resetCredits, 2)
+
+        let afterExpiry = Date(timeIntervalSince1970: TimeInterval(fiveDaysFourHours + 60))
+        XCTAssertEqual(snapshot.subscriptionRemainingBadge(now: afterExpiry), "Hết hạn")
+        XCTAssertEqual(snapshot.subscriptionRemainingDetail(now: afterExpiry), "Đã hết hạn")
+    }
+
+    func testQuotaWindowFormatsRemainingDuration() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let futureWindow = QuotaWindow(
+            label: "5 giờ",
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetsAt: 1_700_000_000 + (2 * 3_600) + (15 * 60),
+            windowMinutes: 300
+        )
+        let pastWindow = QuotaWindow(
+            label: "5 giờ",
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetsAt: 1_699_999_000,
+            windowMinutes: 300
+        )
+
+        XCTAssertEqual(futureWindow.remainingDurationText(now: now), "còn 2g 15p")
+        XCTAssertEqual(pastWindow.remainingDurationText(now: now), "đang cập nhật")
+    }
 }

@@ -21,21 +21,25 @@ enum CockpitTheme {
 
 struct CockpitBackdrop: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             (scheme == .dark ? Color.black : Color(.systemGroupedBackground))
-            Circle()
-                .fill(CockpitTheme.violet.opacity(scheme == .dark ? 0.26 : 0.12))
-                .frame(width: 330, height: 330)
-                .blur(radius: 85)
-                .offset(x: 150, y: -280)
-            Circle()
-                .fill(CockpitTheme.accent.opacity(scheme == .dark ? 0.18 : 0.08))
-                .frame(width: 280, height: 280)
-                .blur(radius: 90)
-                .offset(x: -170, y: 260)
+            if !reduceTransparency {
+                Circle()
+                    .fill(CockpitTheme.violet.opacity(scheme == .dark ? 0.26 : 0.12))
+                    .frame(width: 330, height: 330)
+                    .blur(radius: 85)
+                    .offset(x: 150, y: -280)
+                Circle()
+                    .fill(CockpitTheme.accent.opacity(scheme == .dark ? 0.18 : 0.08))
+                    .frame(width: 280, height: 280)
+                    .blur(radius: 90)
+                    .offset(x: -170, y: 260)
+            }
         }
+        .drawingGroup()
         .ignoresSafeArea()
     }
 }
@@ -51,22 +55,30 @@ struct ProfileArtwork: View {
             RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
                 .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
             Circle()
-                .fill(.white.opacity(0.22))
-                .frame(width: size * 0.72)
-                .blur(radius: size * 0.12)
+                .fill(
+                    RadialGradient(
+                        colors: [.white.opacity(0.28), .white.opacity(0)],
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: size * 0.42
+                    )
+                )
+                .frame(width: size * 0.84, height: size * 0.84)
                 .offset(x: size * 0.28, y: -size * 0.25)
             Image(systemName: symbol)
                 .font(.system(size: size * 0.38, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+                .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
         }
         .frame(width: size, height: size)
-        .shadow(color: colors[0].opacity(0.3), radius: size * 0.2, y: size * 0.12)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        .shadow(color: colors[0].opacity(0.24), radius: size * 0.14, y: size * 0.08)
     }
 }
 
 struct GlassCardModifier: ViewModifier {
     var cornerRadius: CGFloat = 24
+    var elevated: Bool = true
 
     func body(content: Content) -> some View {
         content
@@ -75,13 +87,13 @@ struct GlassCardModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .stroke(.white.opacity(0.10), lineWidth: 0.8)
             )
-            .shadow(color: .black.opacity(0.10), radius: 18, y: 9)
+            .shadow(color: .black.opacity(elevated ? 0.10 : 0), radius: elevated ? 16 : 0, y: elevated ? 8 : 0)
     }
 }
 
 extension View {
-    func glassCard(cornerRadius: CGFloat = 24) -> some View {
-        modifier(GlassCardModifier(cornerRadius: cornerRadius))
+    func glassCard(cornerRadius: CGFloat = 24, elevated: Bool = true) -> some View {
+        modifier(GlassCardModifier(cornerRadius: cornerRadius, elevated: elevated))
     }
 }
 
